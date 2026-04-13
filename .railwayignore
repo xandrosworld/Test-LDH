@@ -1,0 +1,6 @@
+HS_Dataset/
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.zip

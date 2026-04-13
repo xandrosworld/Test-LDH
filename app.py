@@ -1,0 +1,795 @@
+# -*- coding: utf-8 -*-
+"""
+PDF Dataset Generator — Web App
+Chạy: python app.py
+Mở trình duyệt: http://localhost:5000
+"""
+
+import io
+import os
+import random
+import threading
+import uuid
+import zipfile
+from pathlib import Path
+
+import fitz
+from flask import Flask, jsonify, render_template_string, request, send_file, Response
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024  # 500 MB
+
+# ── Job store (in-memory) ─────────────────────────────────────
+jobs: dict[str, dict] = {}
+jobs_lock = threading.Lock()
+
+
+# ══════════════════════════════════════════════════════════════
+#  PDF TRANSFORMATIONS
+# ══════════════════════════════════════════════════════════════
+
+def pdf_to_images(pdf_bytes: bytes, dpi: int = 150):
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    images = []
+    mat = fitz.Matrix(dpi / 72, dpi / 72)
+    for page in doc:
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        images.append(img)
+    doc.close()
+    return images
+
+
+def images_to_pdf_bytes(images: list) -> bytes:
+    buf = io.BytesIO()
+    imgs = [img.convert("RGB") for img in images]
+    imgs[0].save(buf, format="PDF", save_all=True, append_images=imgs[1:])
+    return buf.getvalue()
+
+
+# ── Biến thể 1: 100 DPI ──────────────────────────────────────
+def apply_100dpi(pdf_bytes: bytes) -> bytes:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    images = []
+    mat = fitz.Matrix(100 / 72, 100 / 72)
+    for page in doc:
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        images.append(img)
+    doc.close()
+    return images_to_pdf_bytes(images)
+
+
+# ── Biến thể 2: Nghiêng ───────────────────────────────────────
+def apply_nghieng(pdf_bytes: bytes) -> bytes:
+    images = pdf_to_images(pdf_bytes)
+    result = []
+    for img in images:
+        angle = random.uniform(2.0, 8.0) * random.choice([-1, 1])
+        result.append(img.rotate(angle, expand=False, fillcolor=(255, 255, 255)))
+    return images_to_pdf_bytes(result)
+
+
+# ── Biến thể 3: Chèn dầu ─────────────────────────────────────
+def apply_chen_dau(pdf_bytes: bytes) -> bytes:
+    images = pdf_to_images(pdf_bytes)
+    result = []
+    for img in images:
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        for _ in range(random.randint(3, 7)):
+            cx = random.randint(int(w * 0.1), int(w * 0.9))
+            cy = random.randint(int(h * 0.15), int(h * 0.85))
+            rx, ry = random.randint(20, 70), random.randint(15, 50)
+            r, g = random.randint(90, 140), random.randint(70, 110)
+            b, a = random.randint(10, 50), random.randint(80, 150)
+            draw.ellipse([(cx-rx, cy-ry), (cx+rx, cy+ry)], fill=(r, g, b, a))
+            draw.ellipse([(cx-rx//2+random.randint(-15,15),
+                           cy-ry//2+random.randint(-10,10)),
+                          (cx+rx//2, cy+ry//2)],
+                         fill=(max(0,r-20), max(0,g-20), b, max(0,a-30)))
+        overlay = overlay.filter(ImageFilter.GaussianBlur(radius=4))
+        merged = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        result.append(merged)
+    return images_to_pdf_bytes(result)
+
+
+# ── Biến thể 4: Ngược trang chẵn ─────────────────────────────
+def apply_nguoc_trang(pdf_bytes: bytes) -> bytes:
+    images = pdf_to_images(pdf_bytes)
+    result = []
+    for i, img in enumerate(images):
+        if (i + 1) % 2 == 0:
+            img = img.rotate(180)
+        result.append(img)
+    return images_to_pdf_bytes(result)
+
+
+# ── Biến thể 5: Sọc ngang ─────────────────────────────────────
+def apply_soc_ngang(pdf_bytes: bytes) -> bytes:
+    images = pdf_to_images(pdf_bytes)
+    result = []
+    for img in images:
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        for _ in range(random.randint(5, 15)):
+            y = random.randint(int(h * 0.05), int(h * 0.95))
+            t = random.randint(2, 8)
+            a = random.randint(60, 180)
+            s = random.randint(30, 100)
+            draw.rectangle([(0, y), (w, y + t)], fill=(s, s, s, a))
+        merged = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        result.append(merged)
+    return images_to_pdf_bytes(result)
+
+
+# ── Biến thể 6: Watermark ─────────────────────────────────────
+def apply_watermark(pdf_bytes: bytes, text: str = "BẢN SAO") -> bytes:
+    images = pdf_to_images(pdf_bytes)
+    result = []
+    for img in images:
+        w, h = img.size
+        wm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(wm)
+        font_size = max(40, w // 8)
+        font = None
+        # Cross-platform font search (Windows + Linux/Railway)
+        font_candidates = [
+            "arial.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ]
+        for fp in font_candidates:
+            try:
+                font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        txt_img = Image.new("RGBA", (tw + 20, th + 20), (0, 0, 0, 0))
+        ImageDraw.Draw(txt_img).text((10, 10), text, font=font, fill=(180, 0, 0, 120))
+        txt_img = txt_img.rotate(45, expand=True)
+        tw2, th2 = txt_img.size
+        for y in range(-th2, h + th2, th2 + 60):
+            for x in range(-tw2, w + tw2, tw2 + 60):
+                wm.paste(txt_img, (x, y), txt_img)
+        merged = Image.alpha_composite(img.convert("RGBA"), wm).convert("RGB")
+        result.append(merged)
+    return images_to_pdf_bytes(result)
+
+
+# ══════════════════════════════════════════════════════════════
+#  VARIANT REGISTRY
+# ══════════════════════════════════════════════════════════════
+VARIANTS = [
+    ("01_100dpi",      "100 DPI (mờ)",         apply_100dpi),
+    ("02_nghieng",     "Bị nghiêng",            apply_nghieng),
+    ("03_chen_dau",    "Chèn vết dầu",          apply_chen_dau),
+    ("04_nguoc_trang", "Ngược trang 2,4,6,...", apply_nguoc_trang),
+    ("05_soc_ngang",   "Sọc ngang",             apply_soc_ngang),
+    ("06_watermark",   "Watermark",             apply_watermark),
+]
+
+
+# ══════════════════════════════════════════════════════════════
+#  JOB PROCESSOR (chạy background thread)
+# ══════════════════════════════════════════════════════════════
+def run_job(job_id: str, files_data: list[tuple[str, bytes]]):
+    """files_data: list of (original_filename, pdf_bytes)"""
+    with jobs_lock:
+        jobs[job_id]["status"] = "running"
+        jobs[job_id]["total"]  = len(files_data) * len(VARIANTS)
+        jobs[job_id]["done"]   = 0
+        jobs[job_id]["log"]    = []
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fname, pdf_bytes in files_data:
+            stem = Path(fname).stem
+            for var_key, var_label, var_fn in VARIANTS:
+                try:
+                    out_bytes = var_fn(pdf_bytes)
+                    arc_name  = f"{stem}/{stem}__{var_key}.pdf"
+                    zf.writestr(arc_name, out_bytes)
+                    msg = f"✓  {stem}  →  {var_label}"
+                except Exception as e:
+                    msg = f"✗  {stem}  [{var_label}]  lỗi: {e}"
+
+                with jobs_lock:
+                    jobs[job_id]["done"] += 1
+                    jobs[job_id]["log"].append(msg)
+
+    zip_buf.seek(0)
+    with jobs_lock:
+        jobs[job_id]["status"]  = "done"
+        jobs[job_id]["zip_data"] = zip_buf.read()
+
+
+# ══════════════════════════════════════════════════════════════
+#  ROUTES
+# ══════════════════════════════════════════════════════════════
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE)
+
+
+@app.route("/api/process", methods=["POST"])
+def api_process():
+    uploaded = request.files.getlist("files")
+    if not uploaded:
+        return jsonify({"error": "Chưa có file nào được upload"}), 400
+
+    files_data = []
+    for f in uploaded:
+        if not f.filename.lower().endswith(".pdf"):
+            return jsonify({"error": f"'{f.filename}' không phải PDF"}), 400
+        files_data.append((f.filename, f.read()))
+
+    job_id = str(uuid.uuid4())
+    with jobs_lock:
+        jobs[job_id] = {"status": "queued", "done": 0, "total": 0, "log": []}
+
+    t = threading.Thread(target=run_job, args=(job_id, files_data), daemon=True)
+    t.start()
+
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/api/status/<job_id>")
+def api_status(job_id):
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "Job không tồn tại"}), 404
+
+    pct = int(job["done"] / job["total"] * 100) if job["total"] else 0
+    return jsonify({
+        "status":   job["status"],
+        "done":     job["done"],
+        "total":    job["total"],
+        "percent":  pct,
+        "log":      job["log"][-30:],   # 30 dòng gần nhất
+    })
+
+
+@app.route("/api/download/<job_id>")
+def api_download(job_id):
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if not job or job["status"] != "done":
+        return jsonify({"error": "Job chưa hoàn thành"}), 400
+
+    zip_bytes = job["zip_data"]
+    return send_file(
+        io.BytesIO(zip_bytes),
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name="pdf_dataset.zip",
+    )
+
+
+# ══════════════════════════════════════════════════════════════
+#  HTML PAGE
+# ══════════════════════════════════════════════════════════════
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PDF Dataset Generator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:       #0d0f14;
+    --card:     #151820;
+    --card2:    #1c1f2b;
+    --border:   #2a2d3e;
+    --accent:   #6366f1;
+    --accent2:  #818cf8;
+    --success:  #22c55e;
+    --danger:   #ef4444;
+    --warn:     #f59e0b;
+    --text:     #e2e8f0;
+    --muted:    #64748b;
+    --radius:   14px;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Inter', sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 40px 20px 80px;
+  }
+
+  /* ── Header ───────────────────────────────────────────────── */
+  .header {
+    text-align: center;
+    margin-bottom: 40px;
+  }
+  .header .badge {
+    display: inline-block;
+    background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    padding: 4px 14px;
+    border-radius: 20px;
+    margin-bottom: 16px;
+  }
+  .header h1 {
+    font-size: clamp(24px, 5vw, 40px);
+    font-weight: 700;
+    background: linear-gradient(135deg, #e2e8f0 0%, #818cf8 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    margin-bottom: 10px;
+  }
+  .header p { color: var(--muted); font-size: 15px; }
+
+  /* ── Main card ────────────────────────────────────────────── */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 32px;
+    width: 100%;
+    max-width: 760px;
+    margin-bottom: 20px;
+  }
+  .card-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 20px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-title::before {
+    content: '';
+    display: inline-block;
+    width: 3px; height: 14px;
+    background: var(--accent);
+    border-radius: 2px;
+  }
+
+  /* ── Drop zone ────────────────────────────────────────────── */
+  #drop-zone {
+    border: 2px dashed var(--border);
+    border-radius: 12px;
+    padding: 48px 24px;
+    text-align: center;
+    cursor: pointer;
+    transition: all .25s;
+    background: var(--card2);
+    position: relative;
+  }
+  #drop-zone.hover {
+    border-color: var(--accent);
+    background: rgba(99,102,241,.08);
+  }
+  #drop-zone .icon {
+    font-size: 48px;
+    margin-bottom: 12px;
+    line-height: 1;
+  }
+  #drop-zone h3 { font-size: 17px; font-weight: 600; margin-bottom: 6px; }
+  #drop-zone p  { color: var(--muted); font-size: 14px; }
+  #drop-zone .browse {
+    display: inline-block;
+    margin-top: 16px;
+    padding: 8px 22px;
+    background: var(--accent);
+    color: #fff;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .2s, transform .15s;
+  }
+  #drop-zone .browse:hover { background: var(--accent2); transform: translateY(-1px); }
+  #file-input { display: none; }
+
+  /* ── File list ────────────────────────────────────────────── */
+  #file-list { margin-top: 20px; display: flex; flex-direction: column; gap: 10px; }
+  .file-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--card2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    animation: slideIn .2s ease;
+  }
+  @keyframes slideIn {
+    from { opacity: 0; transform: translateY(-8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .file-item .file-icon { font-size: 22px; flex-shrink: 0; }
+  .file-item .file-info { flex: 1; overflow: hidden; }
+  .file-item .file-name {
+    font-size: 14px; font-weight: 500;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .file-item .file-size { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .file-item .remove-btn {
+    background: none; border: none; color: var(--muted);
+    cursor: pointer; font-size: 18px; padding: 4px 6px;
+    border-radius: 6px; transition: color .15s, background .15s;
+    flex-shrink: 0;
+  }
+  .file-item .remove-btn:hover { color: var(--danger); background: rgba(239,68,68,.1); }
+
+  /* ── Variant badges ───────────────────────────────────────── */
+  .variants-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 10px;
+  }
+  .variant-chip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--card2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 13px;
+  }
+  .variant-chip .num {
+    font-size: 11px; font-weight: 700;
+    background: rgba(99,102,241,.2);
+    color: var(--accent2);
+    border-radius: 6px;
+    padding: 2px 8px;
+    flex-shrink: 0;
+  }
+
+  /* ── Action button ────────────────────────────────────────── */
+  #process-btn {
+    width: 100%;
+    padding: 16px;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    color: #fff;
+    border: none;
+    border-radius: 12px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity .2s, transform .15s, box-shadow .2s;
+    box-shadow: 0 4px 24px rgba(99,102,241,.35);
+    margin-top: 24px;
+    letter-spacing: .3px;
+  }
+  #process-btn:hover:not(:disabled) {
+    opacity: .9; transform: translateY(-2px);
+    box-shadow: 0 8px 32px rgba(99,102,241,.5);
+  }
+  #process-btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+
+  /* ── Progress ─────────────────────────────────────────────── */
+  #progress-section { display: none; }
+  .progress-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .progress-label { font-size: 14px; font-weight: 500; }
+  .progress-pct   { font-size: 14px; color: var(--accent2); font-weight: 600; }
+  .progress-bar-wrap {
+    background: var(--card2);
+    border-radius: 99px;
+    height: 10px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .progress-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #6366f1, #8b5cf6);
+    border-radius: 99px;
+    transition: width .4s ease;
+    width: 0%;
+    box-shadow: 0 0 10px rgba(99,102,241,.6);
+  }
+  .progress-stats {
+    display: flex; gap: 20px;
+    margin-top: 10px; font-size: 13px; color: var(--muted);
+  }
+  #log-box {
+    background: #0a0c10;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    height: 200px;
+    overflow-y: auto;
+    font-family: monospace;
+    font-size: 12.5px;
+    margin-top: 16px;
+    line-height: 1.7;
+  }
+  #log-box .log-ok   { color: #22c55e; }
+  #log-box .log-err  { color: #ef4444; }
+
+  /* ── Download section ─────────────────────────────────────── */
+  #download-section { display: none; }
+  .download-card {
+    background: linear-gradient(135deg, rgba(99,102,241,.15), rgba(139,92,246,.1));
+    border: 1px solid rgba(99,102,241,.4);
+    border-radius: 14px;
+    padding: 28px;
+    text-align: center;
+  }
+  .download-card .check { font-size: 48px; margin-bottom: 12px; }
+  .download-card h3 { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+  .download-card p  { color: var(--muted); font-size: 14px; margin-bottom: 24px; }
+  #download-btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 14px 36px;
+    background: linear-gradient(135deg, #22c55e, #16a34a);
+    color: #fff; border: none; border-radius: 10px;
+    font-size: 15px; font-weight: 600; cursor: pointer;
+    transition: transform .15s, box-shadow .2s;
+    box-shadow: 0 4px 20px rgba(34,197,94,.3);
+    text-decoration: none;
+  }
+  #download-btn:hover { transform: translateY(-2px); box-shadow: 0 8px 28px rgba(34,197,94,.4); }
+  #new-btn {
+    display: inline-block; margin-top: 14px;
+    color: var(--muted); font-size: 13px; cursor: pointer;
+    text-decoration: underline; background: none; border: none;
+    transition: color .15s;
+  }
+  #new-btn:hover { color: var(--text); }
+
+  /* ── Scrollbar ────────────────────────────────────────────── */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<!-- Header -->
+<div class="header">
+  <div class="badge">IDP Tool</div>
+  <h1>PDF Dataset Generator</h1>
+  <p>Upload PDF → tự động tạo 6 biến thể lỗi scan → tải về ZIP</p>
+</div>
+
+<!-- Upload Card -->
+<div class="card" id="upload-section">
+  <div class="card-title">Chọn file PDF</div>
+
+  <div id="drop-zone">
+    <div class="icon">📄</div>
+    <h3>Kéo thả file vào đây</h3>
+    <p>Hoặc bấm nút bên dưới để chọn file<br>
+       <small style="color:#475569">Hỗ trợ nhiều file cùng lúc • Chỉ nhận file .pdf</small>
+    </p>
+    <label class="browse" for="file-input">Chọn file PDF</label>
+    <input type="file" id="file-input" multiple accept=".pdf">
+  </div>
+
+  <div id="file-list"></div>
+
+  <button id="process-btn" disabled onclick="startProcess()">
+    ⚡  Bắt đầu xử lý
+  </button>
+</div>
+
+<!-- Variant info -->
+<div class="card">
+  <div class="card-title">6 biến thể sẽ được tạo</div>
+  <div class="variants-grid">
+    <div class="variant-chip"><span class="num">01</span>100 DPI — ảnh mờ</div>
+    <div class="variant-chip"><span class="num">02</span>Bị nghiêng 2°–8°</div>
+    <div class="variant-chip"><span class="num">03</span>Chèn vết dầu/bẩn</div>
+    <div class="variant-chip"><span class="num">04</span>Ngược trang 2,4,6,…</div>
+    <div class="variant-chip"><span class="num">05</span>Sọc ngang</div>
+    <div class="variant-chip"><span class="num">06</span>Watermark "BẢN SAO"</div>
+  </div>
+</div>
+
+<!-- Progress Card -->
+<div class="card" id="progress-section">
+  <div class="card-title">Đang xử lý…</div>
+  <div class="progress-header">
+    <span class="progress-label" id="progress-label">Chuẩn bị…</span>
+    <span class="progress-pct" id="progress-pct">0%</span>
+  </div>
+  <div class="progress-bar-wrap">
+    <div class="progress-bar-fill" id="progress-bar"></div>
+  </div>
+  <div class="progress-stats">
+    <span id="progress-count">0 / 0 biến thể</span>
+  </div>
+  <div id="log-box"></div>
+</div>
+
+<!-- Download Card -->
+<div class="card" id="download-section">
+  <div class="download-card">
+    <div class="check">✅</div>
+    <h3>Xử lý hoàn tất!</h3>
+    <p id="download-summary">Tất cả biến thể đã được tạo thành công.</p>
+    <a id="download-btn">⬇️  Tải về ZIP</a>
+    <br>
+    <button class="new-btn" id="new-btn" onclick="resetApp()">← Xử lý file mới</button>
+  </div>
+</div>
+
+<script>
+// ─── State ────────────────────────────────────────────────────
+let selectedFiles = [];
+let currentJobId  = null;
+let pollTimer     = null;
+let logOffset     = 0;
+
+// ─── Drop zone ────────────────────────────────────────────────
+const dropZone  = document.getElementById('drop-zone');
+const fileInput = document.getElementById('file-input');
+
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('hover'); });
+dropZone.addEventListener('dragleave', ()  => dropZone.classList.remove('hover'));
+dropZone.addEventListener('drop', e => {
+  e.preventDefault(); dropZone.classList.remove('hover');
+  addFiles([...e.dataTransfer.files]);
+});
+fileInput.addEventListener('change', () => { addFiles([...fileInput.files]); fileInput.value=''; });
+
+function addFiles(files) {
+  const pdfs = files.filter(f => f.name.toLowerCase().endsWith('.pdf'));
+  if (pdfs.length < files.length) alert(`Bỏ qua ${files.length - pdfs.length} file không phải PDF.`);
+  pdfs.forEach(f => {
+    if (!selectedFiles.find(x => x.name === f.name && x.size === f.size))
+      selectedFiles.push(f);
+  });
+  renderFileList();
+}
+
+function removeFile(idx) {
+  selectedFiles.splice(idx, 1);
+  renderFileList();
+}
+
+function fmtSize(bytes) {
+  if (bytes < 1024)       return bytes + ' B';
+  if (bytes < 1048576)    return (bytes/1024).toFixed(1) + ' KB';
+  return (bytes/1048576).toFixed(1) + ' MB';
+}
+
+function renderFileList() {
+  const list = document.getElementById('file-list');
+  const btn  = document.getElementById('process-btn');
+  list.innerHTML = '';
+  selectedFiles.forEach((f, i) => {
+    list.innerHTML += `
+      <div class="file-item">
+        <span class="file-icon">📋</span>
+        <div class="file-info">
+          <div class="file-name">${f.name}</div>
+          <div class="file-size">${fmtSize(f.size)}</div>
+        </div>
+        <button class="remove-btn" onclick="removeFile(${i})" title="Xoá">✕</button>
+      </div>`;
+  });
+  btn.disabled = selectedFiles.length === 0;
+  btn.textContent = selectedFiles.length
+    ? `⚡  Xử lý ${selectedFiles.length} file  →  ${selectedFiles.length * 6} biến thể`
+    : '⚡  Bắt đầu xử lý';
+}
+
+// ─── Process ──────────────────────────────────────────────────
+async function startProcess() {
+  if (!selectedFiles.length) return;
+
+  document.getElementById('process-btn').disabled = true;
+  document.getElementById('progress-section').style.display = 'block';
+  document.getElementById('download-section').style.display = 'none';
+  document.getElementById('log-box').innerHTML = '';
+  logOffset = 0;
+
+  const formData = new FormData();
+  selectedFiles.forEach(f => formData.append('files', f));
+
+  let res, data;
+  try {
+    res  = await fetch('/api/process', { method: 'POST', body: formData });
+    data = await res.json();
+  } catch (err) {
+    alert('Lỗi kết nối: ' + err); return;
+  }
+  if (data.error) { alert(data.error); return; }
+
+  currentJobId = data.job_id;
+  pollTimer    = setInterval(pollStatus, 800);
+}
+
+async function pollStatus() {
+  if (!currentJobId) return;
+  let data;
+  try {
+    const res = await fetch(`/api/status/${currentJobId}`);
+    data = await res.json();
+  } catch { return; }
+
+  // Progress bar
+  const pct = data.percent || 0;
+  document.getElementById('progress-bar').style.width = pct + '%';
+  document.getElementById('progress-pct').textContent  = pct + '%';
+  document.getElementById('progress-count').textContent = `${data.done} / ${data.total} biến thể`;
+  document.getElementById('progress-label').textContent =
+    data.status === 'done' ? 'Hoàn tất!' : 'Đang xử lý…';
+
+  // Log
+  const logBox = document.getElementById('log-box');
+  const newLines = data.log.slice(logOffset);
+  if (newLines.length) {
+    newLines.forEach(line => {
+      const div = document.createElement('div');
+      div.className = line.startsWith('✓') ? 'log-ok' : 'log-err';
+      div.textContent = line;
+      logBox.appendChild(div);
+    });
+    logOffset = data.log.length;
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  if (data.status === 'done') {
+    clearInterval(pollTimer);
+    showDownload(data.done, data.total);
+  }
+}
+
+function showDownload(done, total) {
+  document.getElementById('download-section').style.display = 'block';
+  document.getElementById('download-summary').textContent =
+    `Đã tạo ${done} biến thể từ ${selectedFiles.length} file gốc.`;
+  const btn = document.getElementById('download-btn');
+  btn.href = `/api/download/${currentJobId}`;
+  btn.setAttribute('download', 'pdf_dataset.zip');
+  btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function resetApp() {
+  currentJobId = null;
+  selectedFiles = [];
+  logOffset     = 0;
+  if (pollTimer) clearInterval(pollTimer);
+  renderFileList();
+  document.getElementById('progress-section').style.display = 'none';
+  document.getElementById('download-section').style.display = 'none';
+  document.getElementById('process-btn').disabled = true;
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    print("=" * 55)
+    print("  PDF Dataset Generator — Web App")
+    print(f"  Mở trình duyệt: http://localhost:{port}")
+    print("=" * 55)
+    app.run(debug=False, host="0.0.0.0", port=port, threaded=True)
