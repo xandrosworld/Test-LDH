@@ -172,28 +172,37 @@ def draw_rough_ellipse(draw: ImageDraw.ImageDraw, bbox: tuple[int, int, int, int
         draw.ellipse((bx0, by0, bx1, by1), outline=outline, width=stroke)
 
 
+def make_star_points(cx: int, cy: int, outer_radius: int, inner_radius: float) -> list[tuple[float, float]]:
+    points = []
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        radius = outer_radius if i % 2 == 0 else inner_radius
+        points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+    return points
+
+
 def distress_alpha(image: Image.Image) -> Image.Image:
     w, h = image.size
     mask = Image.new("L", (w, h), 255)
     draw = ImageDraw.Draw(mask)
 
-    for _ in range(max(24, (w * h) // 7000)):
-        rx = random.randint(max(4, w // 90), max(10, w // 18))
-        ry = random.randint(max(3, h // 90), max(8, h // 20))
+    for _ in range(max(8, (w * h) // 18000)):
+        rx = random.randint(max(2, w // 150), max(6, w // 55))
+        ry = random.randint(max(2, h // 150), max(6, h // 55))
         cx = random.randint(0, w)
         cy = random.randint(0, h)
-        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=random.randint(60, 215))
+        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=random.randint(185, 245))
 
-    for _ in range(max(10, w // 28)):
+    for _ in range(max(4, w // 80)):
         x1 = random.randint(0, w)
         y1 = random.randint(0, h)
-        x2 = x1 + random.randint(-max(8, w // 7), max(8, w // 7))
-        y2 = y1 + random.randint(-max(8, h // 7), max(8, h // 7))
-        draw.line((x1, y1, x2, y2), fill=random.randint(70, 190), width=random.randint(1, max(2, w // 130)))
+        x2 = x1 + random.randint(-max(6, w // 12), max(6, w // 12))
+        y2 = y1 + random.randint(-max(6, h // 12), max(6, h // 12))
+        draw.line((x1, y1, x2, y2), fill=random.randint(195, 240), width=random.randint(1, max(1, w // 180)))
 
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(0.8, w / 180)))
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(0.35, w / 320)))
     alpha = ImageChops.multiply(image.getchannel("A"), mask)
-    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=max(0.3, w / 420)))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=max(0.18, w / 520)))
     distressed = image.copy()
     distressed.putalpha(alpha)
     return distressed
@@ -202,52 +211,48 @@ def distress_alpha(image: Image.Image) -> Image.Image:
 def make_circular_stamp(text: str, diameter: int) -> Image.Image:
     stamp = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
     draw = ImageDraw.Draw(stamp)
-    red = (183, 22, 22, 218)
-    outer = max(8, diameter // 28)
-    inner = max(4, diameter // 50)
-    pad = max(14, diameter // 12)
+    red = (185, 28, 28, 190)
+    outer = max(6, diameter // 34)
+    inner = max(3, diameter // 64)
+    pad = max(12, diameter // 11)
 
     draw_rough_ellipse(draw, (outer, outer, diameter - outer, diameter - outer), red, outer,
                        max(2, diameter // 70), 4)
     draw_rough_ellipse(draw, (pad, pad, diameter - pad, diameter - pad), red, inner,
                        max(2, diameter // 90), 3)
 
-    dot_r = max(4, diameter // 38)
-    ring_r = int(diameter * 0.35)
+    dot_r = max(3, diameter // 50)
+    ring_r = int(diameter * 0.355)
     cx = cy = diameter // 2
-    for angle in (20, 90, 160, 230, 300):
+    for angle in (28, 90, 152, 208, 332):
         radians = math.radians(angle)
         dx = int(ring_r * math.cos(radians))
         dy = int(ring_r * math.sin(radians))
         draw.ellipse((cx + dx - dot_r, cy + dy - dot_r, cx + dx + dot_r, cy + dy + dot_r), fill=red)
 
-    arc_font = load_font(max(14, diameter // 17))
-    main_font = load_font(max(24, diameter // 7))
-    sub_font = load_font(max(16, diameter // 15))
-    draw_text_on_arc(stamp, "MSDN 0100710007", (cx, cy), int(diameter * 0.395),
-                     205, 335, arc_font, red)
-    draw_text_on_arc(stamp, "CONG TY CP QUOC TE", (cx, cy), int(diameter * 0.395),
-                     160, 20, arc_font, red)
+    arc_font = load_font(max(11, diameter // 21))
+    main_font = load_font(max(18, diameter // 10))
+    sub_font = load_font(max(11, diameter // 20))
+    draw_text_on_arc(stamp, "CONG TY CO PHAN QUOC TE", (cx, cy), int(diameter * 0.39),
+                     198, 342, arc_font, red)
+    draw_text_on_arc(stamp, "SAO Y BAN CHINH", (cx, cy), int(diameter * 0.39),
+                     162, 18, arc_font, red)
 
-    emblem_r = max(12, diameter // 17)
-    emblem_orbit = int(diameter * 0.11)
-    for angle in range(0, 360, 45):
-        radians = math.radians(angle)
-        ex = cx + int(emblem_orbit * math.cos(radians))
-        ey = cy + int(emblem_orbit * math.sin(radians))
-        draw.ellipse((ex - emblem_r, ey - emblem_r, ex + emblem_r, ey + emblem_r),
-                     outline=red, width=max(2, diameter // 80), fill=(183, 22, 22, 70))
-    draw.ellipse((cx - emblem_r, cy - emblem_r, cx + emblem_r, cy + emblem_r),
-                 outline=red, width=max(2, diameter // 80), fill=(183, 22, 22, 130))
+    star_outer = max(14, diameter // 11)
+    star_points = make_star_points(cx, cy - max(2, diameter // 24), star_outer, star_outer * 0.42)
+    draw.polygon(star_points, outline=red, fill=(185, 28, 28, 72))
+    core_r = max(12, diameter // 8)
+    draw.ellipse((cx - core_r, cy - core_r, cx + core_r, cy + core_r),
+                 outline=red, width=max(2, diameter // 90))
 
-    draw_centered_text(draw, (diameter // 5, diameter // 2 - diameter // 14, diameter * 4 // 5, diameter * 2 // 3),
+    draw_centered_text(draw, (diameter // 4, diameter // 2 + diameter // 12, diameter * 3 // 4, diameter * 3 // 4),
                        text, main_font, red)
-    draw_centered_text(draw, (diameter // 4, diameter * 2 // 3, diameter * 3 // 4, diameter * 5 // 6),
-                       "BAN CHINH", sub_font, red)
+    draw_centered_text(draw, (diameter // 4, diameter * 3 // 4 - diameter // 18, diameter * 3 // 4, diameter * 5 // 6),
+                       "COPY", sub_font, red)
 
     stamp = distress_alpha(stamp)
-    stamp = stamp.filter(ImageFilter.GaussianBlur(radius=max(0.5, diameter / 260)))
-    stamp = stamp.rotate(random.uniform(-14, 14), expand=True, resample=Image.Resampling.BICUBIC)
+    stamp = stamp.filter(ImageFilter.GaussianBlur(radius=max(0.28, diameter / 520)))
+    stamp = stamp.rotate(random.uniform(-10, 10), expand=True, resample=Image.Resampling.BICUBIC)
     stamp = distress_alpha(stamp)
     return stamp
 
@@ -376,27 +381,31 @@ def variant_soc_ngang(pdf_path: Path, out_path: Path):
 def _make_watermark_layer(w: int, h: int, text: str) -> Image.Image:
     """Tạo watermark với lớp chữ đậm hơn và thêm dấu tròn đỏ phía trên."""
     wm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    font = load_font(max(56, w // 5))
+    font = load_font(max(28, w // 10))
     probe = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
     bbox = probe.textbbox((0, 0), text, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
 
-    txt_img = Image.new("RGBA", (tw + 40, th + 40), (0, 0, 0, 0))
-    ImageDraw.Draw(txt_img).text((20, 20), text, font=font, fill=(180, 0, 0, 155))
-    txt_img = txt_img.rotate(45, expand=True)
+    txt_img = Image.new("RGBA", (tw + 48, th + 48), (0, 0, 0, 0))
+    ImageDraw.Draw(txt_img).text((24, 24), text, font=font, fill=(175, 20, 20, 88))
+    txt_img = txt_img.rotate(33, expand=True, resample=Image.Resampling.BICUBIC)
 
     tw2, th2 = txt_img.size
-    x_step = max(120, int(tw2 * 0.7))
-    y_step = max(120, int(th2 * 0.7))
+    x_step = max(140, int(tw2 * 0.95))
+    y_step = max(120, int(th2 * 1.25))
     for y in range(-th2, h + th2, y_step):
         for x in range(-tw2, w + tw2, x_step):
             wm.paste(txt_img, (x, y), txt_img)
 
-    stamp = make_circular_stamp(text, max(180, min(w, h) // 3))
+    stamp = make_circular_stamp(text, max(150, min(w, h) // 5))
     sw, sh = stamp.size
-    x = random.randint(max(-sw // 6, 0), max(w - sw, 0))
-    y = random.randint(int(h * 0.12), max(int(h * 0.72), h - sh))
-    wm.paste(stamp, (x, min(y, max(h - sh, 0))), stamp)
+    x_min = max(0, int(w * 0.18) - sw // 2)
+    x_max = max(x_min, min(max(w - sw, 0), int(w * 0.58)))
+    y_min = max(0, int(h * 0.18))
+    y_max = max(y_min, min(max(h - sh, 0), int(h * 0.58)))
+    x = random.randint(x_min, x_max)
+    y = random.randint(y_min, y_max)
+    wm.paste(stamp, (x, y), stamp)
     return wm
 
 
