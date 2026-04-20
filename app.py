@@ -10,6 +10,7 @@ import math
 import os
 import random
 import threading
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
@@ -242,6 +243,205 @@ def make_circular_stamp(text: str, diameter: int) -> Image.Image:
     return stamp
 
 
+def sanitize_pdf_text(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    stripped = stripped.replace("Đ", "D").replace("đ", "d")
+    return " ".join(stripped.upper().split())
+
+
+def get_pdf_label(text: str, fallback: str = "BAN SAO") -> str:
+    cleaned = sanitize_pdf_text(text)
+    if not cleaned or "?" in cleaned:
+        return fallback
+    return cleaned
+
+
+def pdf_insert_rotated_text(page: fitz.Page, point: fitz.Point, text: str, fontsize: float,
+                            angle: float, color: tuple[float, float, float],
+                            opacity: float, fontname: str = "helv"):
+    if not text:
+        return
+    page.insert_text(
+        point,
+        text,
+        fontname=fontname,
+        fontsize=fontsize,
+        color=color,
+        morph=(point, fitz.Matrix(angle)),
+        fill_opacity=opacity,
+        stroke_opacity=opacity,
+        overlay=True,
+    )
+
+
+def pdf_insert_arc_text(page: fitz.Page, text: str, center: fitz.Point, radius: float,
+                        start_angle: float, end_angle: float, fontsize: float,
+                        color: tuple[float, float, float], opacity: float,
+                        fontname: str = "helv"):
+    text = sanitize_pdf_text(text)
+    if not text:
+        return
+
+    font = fitz.Font(fontname)
+    chars = list(text)
+    widths = []
+    for ch in chars:
+        if ch == " ":
+            widths.append(max(fontsize * 0.34, 4.0))
+        else:
+            widths.append(max(font.text_length(ch, fontsize=fontsize), fontsize * 0.24))
+
+    total = sum(widths) or 1.0
+    arc_len = abs(math.radians(end_angle - start_angle)) * radius
+    scale = min(1.18, max(0.82, arc_len / total))
+    cursor = max(0.0, (arc_len - total * scale) / 2)
+    direction = 1 if end_angle >= start_angle else -1
+
+    for ch, width in zip(chars, widths):
+        mid = cursor + (width * scale / 2)
+        angle = start_angle + direction * math.degrees(mid / max(radius, 1))
+        cursor += width * scale
+        if ch == " ":
+            continue
+
+        radians = math.radians(angle)
+        x = center.x + radius * math.cos(radians) - (width * scale / 2)
+        y = center.y + radius * math.sin(radians) + fontsize * 0.32
+        rotation = angle + 90 if direction > 0 else angle - 90
+        pdf_insert_rotated_text(page, fitz.Point(x, y), ch, fontsize, rotation, color, opacity, fontname=fontname)
+
+
+def pdf_add_text_watermark(page: fitz.Page, text: str):
+    text = get_pdf_label(text)
+    if not text:
+        return
+
+    w = page.rect.width
+    h = page.rect.height
+    color = (0.72, 0.12, 0.12)
+    fontsize = max(26.0, w / 9.8)
+    angle = -33
+    font = fitz.Font("helv")
+    text_w = font.text_length(text, fontsize=fontsize)
+    x_step = max(120.0, text_w * 0.95)
+    y_step = max(90.0, fontsize * 2.5)
+    y = -fontsize * 0.8
+    while y < h + fontsize * 2:
+        x = -text_w
+        while x < w + text_w:
+            pt = fitz.Point(x, y)
+            pdf_insert_rotated_text(page, pt, text, fontsize, angle, color, 0.11)
+            x += x_step
+        y += y_step
+
+
+def pdf_draw_rough_circle(page: fitz.Page, center: fitz.Point, radius: float,
+                          width: float, color: tuple[float, float, float],
+                          opacity: float, passes: int, jitter: float):
+    for _ in range(passes):
+        dx = random.uniform(-jitter, jitter)
+        dy = random.uniform(-jitter, jitter)
+        dr = random.uniform(-jitter, jitter)
+        page.draw_circle(
+            fitz.Point(center.x + dx, center.y + dy),
+            max(2.0, radius + dr),
+            color=color,
+            width=max(0.7, width + random.uniform(-width * 0.22, width * 0.22)),
+            stroke_opacity=max(0.12, opacity + random.uniform(-0.05, 0.04)),
+            overlay=True,
+        )
+
+
+def pdf_add_selectable_stamp(page: fitz.Page, center: fitz.Point, diameter: float, text: str):
+    color = (0.73, 0.13, 0.13)
+    opacity = 0.56
+    radius = diameter / 2
+    outer_radius = radius - diameter * 0.035
+    inner_radius = radius - diameter * 0.12
+    outer_width = max(1.4, diameter * 0.018)
+    inner_width = max(0.8, diameter * 0.007)
+
+    pdf_draw_rough_circle(page, center, outer_radius, outer_width, color, opacity, 4, diameter * 0.01)
+    pdf_draw_rough_circle(page, center, inner_radius, inner_width, color, opacity * 0.95, 3, diameter * 0.007)
+
+    dot_radius = max(1.2, diameter * 0.013)
+    orbit = diameter * 0.355
+    for angle in (28, 90, 152, 208, 332):
+        radians = math.radians(angle)
+        px = center.x + orbit * math.cos(radians)
+        py = center.y + orbit * math.sin(radians)
+        page.draw_circle(
+            fitz.Point(px, py),
+            dot_radius,
+            color=color,
+            fill=color,
+            width=0.5,
+            stroke_opacity=opacity,
+            fill_opacity=opacity,
+            overlay=True,
+        )
+
+    pdf_insert_arc_text(page, "CONG TY CO PHAN QUOC TE", center, diameter * 0.39,
+                        198, 342, max(7.0, diameter * 0.052), color, opacity * 0.92)
+    pdf_insert_arc_text(page, "SAO Y BAN CHINH", center, diameter * 0.39,
+                        162, 18, max(7.0, diameter * 0.052), color, opacity * 0.92)
+
+    mid_text = get_pdf_label(text)
+    pdf_insert_rotated_text(
+        page,
+        fitz.Point(center.x - diameter * 0.17, center.y + diameter * 0.11),
+        mid_text,
+        max(9.0, diameter * 0.082),
+        0,
+        color,
+        opacity * 0.96,
+    )
+    pdf_insert_rotated_text(
+        page,
+        fitz.Point(center.x - diameter * 0.08, center.y + diameter * 0.23),
+        "COPY",
+        max(6.5, diameter * 0.045),
+        0,
+        color,
+        opacity * 0.9,
+    )
+    hidden_rect = fitz.Rect(
+        center.x - diameter * 0.33,
+        center.y - diameter * 0.06,
+        center.x + diameter * 0.33,
+        center.y + diameter * 0.28,
+    )
+    page.insert_textbox(
+        hidden_rect,
+        f"CONG TY CO PHAN QUOC TE\nSAO Y BAN CHINH\n{mid_text} COPY",
+        fontname="helv",
+        fontsize=max(5.5, diameter * 0.034),
+        align=1,
+        color=color,
+        fill_opacity=0.03,
+        stroke_opacity=0.03,
+        overlay=True,
+    )
+
+
+def apply_pdf_watermark(pdf_bytes: bytes, text: str = "BẢN SAO") -> bytes:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    for page in doc:
+        rect = page.rect
+        w, h = rect.width, rect.height
+        pdf_add_text_watermark(page, text)
+
+        diameter = max(110.0, min(w, h) * 0.24)
+        cx = random.uniform(w * 0.32, w * 0.58)
+        cy = random.uniform(h * 0.28, h * 0.54)
+        pdf_add_selectable_stamp(page, fitz.Point(cx, cy), diameter, text)
+
+    out = doc.tobytes(garbage=4, deflate=True)
+    doc.close()
+    return out
+
+
 # ── Biến thể 1: 100 DPI ──────────────────────────────────────
 def apply_100dpi(pdf_bytes: bytes) -> bytes:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -322,23 +522,7 @@ def apply_soc_ngang(pdf_bytes: bytes) -> bytes:
 
 # ── Biến thể 6: Watermark ─────────────────────────────────────
 def apply_watermark(pdf_bytes: bytes, text: str = "BẢN SAO") -> bytes:
-    images = pdf_to_images(pdf_bytes)
-    result = []
-    for img in images:
-        w, h = img.size
-        wm = make_text_watermark_layer(w, h, text)
-        stamp = make_circular_stamp(text, max(150, min(w, h) // 5))
-        sw, sh = stamp.size
-        x_min = max(0, int(w * 0.18) - sw // 2)
-        x_max = max(x_min, min(max(w - sw, 0), int(w * 0.58)))
-        y_min = max(0, int(h * 0.18))
-        y_max = max(y_min, min(max(h - sh, 0), int(h * 0.58)))
-        x = random.randint(x_min, x_max)
-        y = random.randint(y_min, y_max)
-        wm.paste(stamp, (x, y), stamp)
-        merged = Image.alpha_composite(img.convert("RGBA"), wm).convert("RGB")
-        result.append(merged)
-    return images_to_pdf_bytes(result)
+    return apply_pdf_watermark(pdf_bytes, text)
 
 
 # ══════════════════════════════════════════════════════════════
