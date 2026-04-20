@@ -6,6 +6,7 @@ Mở trình duyệt: http://localhost:5000
 """
 
 import io
+import math
 import os
 import random
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import fitz
 from flask import Flask, jsonify, render_template_string, request, send_file, Response
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024  # 500 MB
@@ -46,6 +47,194 @@ def images_to_pdf_bytes(images: list) -> bytes:
     imgs = [img.convert("RGB") for img in images]
     imgs[0].save(buf, format="PDF", save_all=True, append_images=imgs[1:])
     return buf.getvalue()
+
+
+FONT_CANDIDATES = [
+    "arial.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+
+
+def load_font(font_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for fp in FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(fp, font_size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def draw_centered_text(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
+                       text: str, font: ImageFont.ImageFont, fill: tuple[int, int, int, int]):
+    bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=6)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    x = box[0] + (box[2] - box[0] - tw) / 2
+    y = box[1] + (box[3] - box[1] - th) / 2
+    draw.multiline_text((x, y), text, font=font, fill=fill, align="center", spacing=6)
+
+
+def draw_text_on_arc(base: Image.Image, text: str, center: tuple[int, int], radius: int,
+                     start_angle: float, end_angle: float,
+                     font: ImageFont.ImageFont, fill: tuple[int, int, int, int]):
+    draw = ImageDraw.Draw(base)
+    chars = list(text)
+    if not any(ch.strip() for ch in chars):
+        return
+
+    sample_box = draw.textbbox((0, 0), "A", font=font)
+    space_advance = max(6, int((sample_box[2] - sample_box[0]) * 0.45))
+    glyphs = []
+    for ch in chars:
+        if ch == " ":
+            glyphs.append((ch, space_advance))
+            continue
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        cw = max(1, bbox[2] - bbox[0])
+        glyphs.append((ch, cw + max(2, cw // 8)))
+
+    arc_len = max(1.0, abs(math.radians(end_angle - start_angle)) * radius)
+    total_advance = max(1.0, sum(advance for _, advance in glyphs))
+    advance_scale = min(1.25, max(0.78, arc_len / total_advance))
+    cursor = max(0.0, (arc_len - total_advance * advance_scale) / 2)
+    direction = 1 if end_angle >= start_angle else -1
+
+    for ch, advance in glyphs:
+        mid_advance = cursor + (advance * advance_scale / 2)
+        angle = start_angle + direction * math.degrees(mid_advance / max(radius, 1))
+        cursor += advance * advance_scale
+        if ch == " ":
+            continue
+
+        bbox = draw.textbbox((0, 0), ch, font=font)
+        cw = bbox[2] - bbox[0]
+        ch_h = bbox[3] - bbox[1]
+        glyph = Image.new("RGBA", (cw + 12, ch_h + 12), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glyph)
+        gdraw.text((6, 6), ch, font=font, fill=fill)
+        rotation = angle + 90 if direction > 0 else angle - 90
+        rotated = glyph.rotate(rotation, expand=True, resample=Image.Resampling.BICUBIC)
+        radians = math.radians(angle)
+        x = int(center[0] + radius * math.cos(radians) - rotated.width / 2)
+        y = int(center[1] + radius * math.sin(radians) - rotated.height / 2)
+        base.alpha_composite(rotated, (x, y))
+
+
+def draw_rough_ellipse(draw: ImageDraw.ImageDraw, bbox: tuple[int, int, int, int],
+                       outline: tuple[int, int, int, int], width: int, jitter: int, passes: int):
+    x0, y0, x1, y1 = bbox
+    width_jitter = max(1, width // 5)
+    for _ in range(passes):
+        bx0 = x0 + random.randint(-jitter, jitter)
+        by0 = y0 + random.randint(-jitter, jitter)
+        bx1 = x1 + random.randint(-jitter, jitter)
+        by1 = y1 + random.randint(-jitter, jitter)
+        stroke = max(1, width + random.randint(-width_jitter, width_jitter))
+        draw.ellipse((bx0, by0, bx1, by1), outline=outline, width=stroke)
+
+
+def distress_alpha(image: Image.Image) -> Image.Image:
+    w, h = image.size
+    mask = Image.new("L", (w, h), 255)
+    draw = ImageDraw.Draw(mask)
+
+    for _ in range(max(24, (w * h) // 7000)):
+        rx = random.randint(max(4, w // 90), max(10, w // 18))
+        ry = random.randint(max(3, h // 90), max(8, h // 20))
+        cx = random.randint(0, w)
+        cy = random.randint(0, h)
+        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=random.randint(60, 215))
+
+    for _ in range(max(10, w // 28)):
+        x1 = random.randint(0, w)
+        y1 = random.randint(0, h)
+        x2 = x1 + random.randint(-max(8, w // 7), max(8, w // 7))
+        y2 = y1 + random.randint(-max(8, h // 7), max(8, h // 7))
+        draw.line((x1, y1, x2, y2), fill=random.randint(70, 190), width=random.randint(1, max(2, w // 130)))
+
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=max(0.8, w / 180)))
+    alpha = ImageChops.multiply(image.getchannel("A"), mask)
+    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=max(0.3, w / 420)))
+    distressed = image.copy()
+    distressed.putalpha(alpha)
+    return distressed
+
+
+def make_text_watermark_layer(w: int, h: int, text: str) -> Image.Image:
+    wm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    font = load_font(max(56, w // 5))
+    probe = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+    bbox = probe.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+    txt_img = Image.new("RGBA", (tw + 40, th + 40), (0, 0, 0, 0))
+    ImageDraw.Draw(txt_img).text((20, 20), text, font=font, fill=(180, 0, 0, 155))
+    txt_img = txt_img.rotate(45, expand=True)
+
+    tw2, th2 = txt_img.size
+    x_step = max(120, int(tw2 * 0.7))
+    y_step = max(120, int(th2 * 0.7))
+    for y in range(-th2, h + th2, y_step):
+        for x in range(-tw2, w + tw2, x_step):
+            wm.paste(txt_img, (x, y), txt_img)
+    return wm
+
+
+def make_circular_stamp(text: str, diameter: int) -> Image.Image:
+    stamp = Image.new("RGBA", (diameter, diameter), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(stamp)
+    red = (183, 22, 22, 218)
+    outer = max(8, diameter // 28)
+    inner = max(4, diameter // 50)
+    pad = max(14, diameter // 12)
+
+    draw_rough_ellipse(draw, (outer, outer, diameter - outer, diameter - outer), red, outer,
+                       max(2, diameter // 70), 4)
+    draw_rough_ellipse(draw, (pad, pad, diameter - pad, diameter - pad), red, inner,
+                       max(2, diameter // 90), 3)
+
+    dot_r = max(4, diameter // 38)
+    ring_r = int(diameter * 0.35)
+    cx = cy = diameter // 2
+    for angle in (20, 90, 160, 230, 300):
+        radians = math.radians(angle)
+        dx = int(ring_r * math.cos(radians))
+        dy = int(ring_r * math.sin(radians))
+        draw.ellipse((cx + dx - dot_r, cy + dy - dot_r, cx + dx + dot_r, cy + dy + dot_r), fill=red)
+
+    arc_font = load_font(max(14, diameter // 17))
+    main_font = load_font(max(24, diameter // 7))
+    sub_font = load_font(max(16, diameter // 15))
+    draw_text_on_arc(stamp, "MSDN 0100710007", (cx, cy), int(diameter * 0.395),
+                     205, 335, arc_font, red)
+    draw_text_on_arc(stamp, "CONG TY CP QUOC TE", (cx, cy), int(diameter * 0.395),
+                     160, 20, arc_font, red)
+
+    emblem_r = max(12, diameter // 17)
+    emblem_orbit = int(diameter * 0.11)
+    for angle in range(0, 360, 45):
+        radians = math.radians(angle)
+        ex = cx + int(emblem_orbit * math.cos(radians))
+        ey = cy + int(emblem_orbit * math.sin(radians))
+        draw.ellipse((ex - emblem_r, ey - emblem_r, ex + emblem_r, ey + emblem_r),
+                     outline=red, width=max(2, diameter // 80), fill=(183, 22, 22, 70))
+    draw.ellipse((cx - emblem_r, cy - emblem_r, cx + emblem_r, cy + emblem_r),
+                 outline=red, width=max(2, diameter // 80), fill=(183, 22, 22, 130))
+
+    draw_centered_text(draw, (diameter // 5, diameter // 2 - diameter // 14, diameter * 4 // 5, diameter * 2 // 3),
+                       text, main_font, red)
+    draw_centered_text(draw, (diameter // 4, diameter * 2 // 3, diameter * 3 // 4, diameter * 5 // 6),
+                       "BAN CHINH", sub_font, red)
+
+    stamp = distress_alpha(stamp)
+    stamp = stamp.filter(ImageFilter.GaussianBlur(radius=max(0.5, diameter / 260)))
+    stamp = stamp.rotate(random.uniform(-14, 14), expand=True, resample=Image.Resampling.BICUBIC)
+    stamp = distress_alpha(stamp)
+    return stamp
 
 
 # ── Biến thể 1: 100 DPI ──────────────────────────────────────
@@ -132,36 +321,14 @@ def apply_watermark(pdf_bytes: bytes, text: str = "BẢN SAO") -> bytes:
     result = []
     for img in images:
         w, h = img.size
-        wm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(wm)
-        font_size = max(40, w // 8)
-        font = None
-        # Cross-platform font search (Windows + Linux/Railway)
-        font_candidates = [
-            "arial.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-        ]
-        for fp in font_candidates:
-            try:
-                font = ImageFont.truetype(fp, font_size)
-                break
-            except Exception:
-                continue
-        if font is None:
-            font = ImageFont.load_default()
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        txt_img = Image.new("RGBA", (tw + 20, th + 20), (0, 0, 0, 0))
-        ImageDraw.Draw(txt_img).text((10, 10), text, font=font, fill=(180, 0, 0, 120))
-        txt_img = txt_img.rotate(45, expand=True)
-        tw2, th2 = txt_img.size
-        for y in range(-th2, h + th2, th2 + 60):
-            for x in range(-tw2, w + tw2, tw2 + 60):
-                wm.paste(txt_img, (x, y), txt_img)
+        wm = make_text_watermark_layer(w, h, text)
+        stamp_count = 1 if w < 1200 else random.randint(1, 2)
+        for _ in range(stamp_count):
+            stamp = make_circular_stamp(text, max(180, min(w, h) // 3))
+            sw, sh = stamp.size
+            x = random.randint(max(-sw // 6, 0), max(w - sw, 0))
+            y = random.randint(int(h * 0.12), max(int(h * 0.72), h - sh))
+            wm.paste(stamp, (x, min(y, max(h - sh, 0))), stamp)
         merged = Image.alpha_composite(img.convert("RGBA"), wm).convert("RGB")
         result.append(merged)
     return images_to_pdf_bytes(result)
